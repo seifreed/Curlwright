@@ -58,6 +58,16 @@ _FETCH_JS = """
 }})()
 """
 
+# Reads the HTTP status recorded by Chrome for the top-level document
+# navigation (Chrome 109+ PerformanceNavigationTiming.responseStatus).
+_NAV_STATUS_JS = """
+(() => {
+    const entries = performance.getEntriesByType('navigation');
+    const entry = entries && entries.length ? entries[entries.length - 1] : null;
+    return entry && typeof entry.responseStatus === 'number' ? entry.responseStatus : 0;
+})()
+"""
+
 
 def _is_challenge(html: str) -> bool:
     lowered = (html or "").lower()
@@ -132,19 +142,42 @@ class NodriverBrowserManager:
         tab = await self._browser.get(request.url)
         await self._wait_until_cleared(tab, timeout_ms=timeout_ms)
 
+        current_url = await self._current_url(tab, request.url)
+        fetch_url = self._resolve_fetch_url(request, current_url)
         options = self._runtime.build_fetch_options(request)
         script = _FETCH_JS.format(
-            url=json.dumps(request.url),
+            url=json.dumps(fetch_url),
             options=json.dumps(options),
             timeout_ms=int(timeout_ms),
         )
-        raw = await tab.evaluate(script, await_promise=True, return_by_value=True)
-        response = FetchResponse.from_payload(self._normalize_payload(raw, request.url))
+        try:
+            raw = await tab.evaluate(script, await_promise=True, return_by_value=True)
+            payload, fetch_error = self._normalize_payload(raw, fetch_url)
+        except Exception as exc:
+            logger.debug("nodriver evaluate failed for %s: %s", fetch_url, exc)
+            payload = {"status": 0, "headers": {}, "body": "", "url": fetch_url}
+            fetch_error = str(exc)
+        response = FetchResponse.from_payload(payload)
 
         try:
             html = await tab.get_content()
         except Exception:
             html = ""
+
+        if response.status == 0 and request.follow_redirects and request.method == "GET":
+            fallback = await self._fallback_to_navigated_document(
+                tab,
+                html=html,
+                fallback_url=current_url,
+                fetch_error=fetch_error,
+            )
+            if fallback is not None:
+                response = fallback
+                html = fallback.body
+
+        if response.status == 0 and fetch_error:
+            raise RuntimeError(f"nodriver in-page fetch failed for {fetch_url}: {fetch_error}")
+
         cookie_names = await self._cookie_names()
         return response, cookie_names, html
 
@@ -155,8 +188,11 @@ class NodriverBrowserManager:
             try:
                 html = await tab.get_content()
             except Exception:
-                html = ""
-            if not _is_challenge(html):
+                # Mid-navigation/redirect reads can briefly fail; keep waiting
+                # rather than treating an empty read as a cleared challenge.
+                await asyncio.sleep(1.5)
+                continue
+            if html and html.strip() and not _is_challenge(html):
                 return
             # One mid-flight reload nudges a stalled managed challenge.
             if not reloaded and time.monotonic() > deadline - (timeout_ms / 1000) / 2:
@@ -168,6 +204,70 @@ class NodriverBrowserManager:
             await asyncio.sleep(1.5)
         logger.debug("nodriver: challenge still present after wait window")
 
+    async def _current_url(self, tab, fallback_url: str) -> str:
+        try:
+            href = await tab.evaluate("window.location.href", return_by_value=True)
+        except Exception:
+            logger.debug("nodriver window.location.href read failed", exc_info=True)
+            href = None
+        if isinstance(href, str) and href and href != "about:blank":
+            return href
+        target_url = getattr(tab, "url", None)
+        if isinstance(target_url, str) and target_url and target_url != "about:blank":
+            return target_url
+        return fallback_url
+
+    @staticmethod
+    def _resolve_fetch_url(request: CurlRequest, current_url: str) -> str:
+        # When Chrome already followed a redirect (e.g. a cross-origin redirect
+        # after clearing Cloudflare) and the caller opted into following
+        # redirects (-L), fetch the tab's settled URL so the in-page fetch stays
+        # same-origin instead of failing with a CORS error (HTTP 0).
+        if (
+            request.follow_redirects
+            and request.method in {"GET", "HEAD"}
+            and current_url
+            and "__cf_chl_" not in current_url
+        ):
+            return current_url
+        return request.url
+
+    async def _navigation_status(self, tab) -> int:
+        try:
+            status = await tab.evaluate(_NAV_STATUS_JS, return_by_value=True)
+        except Exception:
+            logger.debug("nodriver navigation status read failed", exc_info=True)
+            return 0
+        return status if isinstance(status, int) and status > 0 else 0
+
+    async def _fallback_to_navigated_document(
+        self, tab, *, html: str, fallback_url: str, fetch_error: str | None
+    ) -> FetchResponse | None:
+        final_url = await self._current_url(tab, fallback_url)
+        if not html.strip():
+            try:
+                html = await tab.get_content()
+            except Exception:
+                html = ""
+        if not html.strip() or _is_challenge(html):
+            return None
+        nav_status = await self._navigation_status(tab)
+        if nav_status == 0 and not final_url.startswith(("http://", "https://")):
+            return None
+        status = nav_status or 200
+        logger.debug(
+            "nodriver in-page fetch failed (%s); falling back to navigated document %s (HTTP %s)",
+            fetch_error or "status 0",
+            final_url,
+            status,
+        )
+        return FetchResponse(
+            status=status,
+            headers={},
+            body=html,
+            url=final_url,
+        )
+
     async def _cookie_names(self) -> list[str]:
         if self._browser is None:
             return []
@@ -178,7 +278,7 @@ class NodriverBrowserManager:
             return []
         return [getattr(c, "name", "") for c in cookies if getattr(c, "name", "")]
 
-    def _normalize_payload(self, raw, fallback_url: str) -> dict:
+    def _normalize_payload(self, raw, fallback_url: str) -> tuple[dict, str | None]:
         payload = raw
         if isinstance(raw, str):
             try:
@@ -187,13 +287,21 @@ class NodriverBrowserManager:
                 payload = None
         if not isinstance(payload, dict):
             logger.debug("nodriver fetch returned unexpected payload: %r", raw)
-            return {"status": 0, "headers": {}, "body": "", "url": fallback_url}
-        return {
-            "status": payload.get("status", 0),
-            "headers": payload.get("headers", {}) or {},
-            "body": payload.get("body", "") or "",
-            "url": payload.get("url") or fallback_url,
-        }
+            return (
+                {"status": 0, "headers": {}, "body": "", "url": fallback_url},
+                "unexpected fetch payload",
+            )
+        error = payload.get("error")
+        error_str = str(error) if error else None
+        return (
+            {
+                "status": payload.get("status", 0),
+                "headers": payload.get("headers", {}) or {},
+                "body": payload.get("body", "") or "",
+                "url": payload.get("url") or fallback_url,
+            },
+            error_str,
+        )
 
     async def create_page(self):
         raise NotImplementedError("nodriver engine uses fetch(); create_page is unused")
